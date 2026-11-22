@@ -1,4 +1,6 @@
 import math
+import re
+from fractions import Fraction
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
@@ -8,7 +10,7 @@ import streamlit as st
 # CONFIGURACIÓN INICIAL
 # =============================================================================
 
-st.set_page_config(page_title="Análisis Estadístico Descriptivo", layout="wide")
+st.set_page_config(page_title="Estadística · UTP", layout="wide")
 
 # Datos de ejemplo
 SAMPLES = {
@@ -21,7 +23,7 @@ SAMPLES = {
 MISSING = {"", "na", "n/a", "null", "nan", "-", "?"}
 
 # =============================================================================
-# LÓGICA ESTADÍSTICA
+# MÓDULO 1 · LÓGICA ESTADÍSTICA
 # =============================================================================
 
 def parse_tokens(tokens):
@@ -168,7 +170,7 @@ def interpretation(r):
     ]
 
 # =============================================================================
-# GRÁFICOS
+# MÓDULO 1 · GRÁFICOS
 # =============================================================================
 
 def histogram(r):
@@ -207,10 +209,884 @@ def density(r):
     return fig
 
 # =============================================================================
+# MÓDULO 2 · TEORÍA DE CONJUNTOS Y PROBABILIDAD
+# =============================================================================
+# Separación lógica pedida en el enunciado:
+#   A. Gestión de conjuntos ........ init_conj, valid_name, split_elements, step_space, step_events
+#   B. Validador / evaluador ....... tokenize, check_parens, Parser, eval_ast, evaluate_expression
+#   C. Cálculos .................... prob_text, formula_rows
+#   D. Visualización ............... venn_figure
+#   E. Interfaz .................... step_* y render_conjuntos
+# Todo se calcula dinámicamente con los datos ingresados (sin resultados fijos).
+
+MODULO_1 = "📊 Estadística descriptiva"
+MODULO_2 = "🎲 Conjuntos y probabilidad"
+
+PASOS_CONJ = [
+    "1. Espacio muestral",
+    "2. Eventos",
+    "3. Operaciones",
+    "4. Evaluador de expresiones",
+    "5. Cardinalidad y probabilidad",
+    "6. Diagramas de Venn",
+    "7. Experimentos y precedencia",
+]
+
+# Experimentos de prueba (solo cargan los DATOS de entrada; todo lo demás se calcula)
+EXPERIMENTS = {
+    "🎲 Lanzamiento de un dado": dict(
+        S=["1", "2", "3", "4", "5", "6"],
+        events={"A": ["2", "4", "6"], "B": ["4", "5", "6"], "C": ["2", "3", "5"]},
+        hint="A: pares · B: mayores que 3 · C: primos"),
+    "🪙 Lanzamiento de dos monedas": dict(
+        S=["CC", "CS", "SC", "SS"],
+        events={"A": ["CC", "CS", "SC"], "B": ["CC", "SS"], "C": ["CC", "CS"]},
+        hint="A: al menos una cara · B: resultados iguales · C: primera cara"),
+    "🔴 Extracción de una bola": dict(
+        S=["R1", "R2", "R3", "R4", "Az1", "Az2", "Az3", "V1", "V2", "V3"],
+        events={"A": ["R1", "R2", "R3", "R4"], "B": ["R1", "R2", "Az1", "Az2", "V1", "V2"], "C": ["Az1", "Az3", "V1", "V3"]},
+        hint="Urna de 10 bolas · A: rojas · B: número 1 o 2 · C: no rojas e impares"),
+}
+
+NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
+RESERVED = {"U"}   # 'U' se admite como símbolo de unión
+
+
+# ---------------------------------------------------------------------------
+# A. Gestión de conjuntos
+# ---------------------------------------------------------------------------
+def init_conj():
+    ss = st.session_state
+    ss.setdefault("conj_S_name", "S")
+    ss.setdefault("conj_S", [])          # lista ordenada de resultados elementales (sin duplicados)
+    ss.setdefault("conj_events", {})     # nombre -> lista de elementos (subconjunto de S)
+    ss.setdefault("conj_ver", 0)         # versión para renovar las claves de los widgets
+    ss.setdefault("conj_expr", "")
+
+def K(name):
+    return f"{name}__{st.session_state.conj_ver}"
+
+def bump():
+    st.session_state.conj_ver += 1
+
+def flash(level, msg):
+    st.session_state.setdefault("conj_flash", []).append((level, msg))
+
+def show_flash():
+    for level, msg in st.session_state.pop("conj_flash", []):
+        getattr(st, level)(msg)
+
+def split_elements(text):
+    return [t for t in re.split(r"[,;\s]+", text.strip()) if t]
+
+def valid_name(name, taken=()):
+    if not name:
+        return "El nombre no puede estar vacío."
+    if not NAME_RE.match(name):
+        return "Usa solo letras, números o guion bajo, empezando por una letra (sin espacios ni tildes)."
+    if name in RESERVED:
+        return "'U' está reservada como símbolo de unión."
+    if name in taken:
+        return f"El nombre '{name}' ya está en uso."
+    return None
+
+def ordered(subset, S):
+    return [x for x in S if x in subset]
+
+def fmt_set(elems):
+    return "{" + ", ".join(elems) + "}" if len(elems) else "∅"
+
+def add_elements(items):
+    S = st.session_state.conj_S
+    added, dups = [], []
+    for it in items:
+        if it in S:
+            dups.append(it)
+        else:
+            S.append(it)
+            added.append(it)
+    return added, list(dict.fromkeys(dups))
+
+def need_space():
+    if not st.session_state.conj_S:
+        st.warning("Primero define el espacio muestral en el paso 1 (o carga un experimento en el paso 7).")
+        return True
+    return False
+
+def need_events(k=1):
+    if len(st.session_state.conj_events) < k:
+        st.warning(f"Necesitas al menos {k} evento(s). Créalos en el paso 2.")
+        return True
+    return False
+
+def next_event_name(events, s_name):
+    for ch in "ABCDEFGHIJKLMNOPQRTVWXYZ":   # se omiten S y U
+        if ch not in events and ch != s_name:
+            return ch
+    i = 1
+    while f"E{i}" in events:
+        i += 1
+    return f"E{i}"
+
+def load_experiment(exp):
+    ss = st.session_state
+    ss.conj_S_name = "S"
+    ss.conj_S = list(exp["S"])
+    ss.conj_events = {k: list(v) for k, v in exp["events"].items()}
+    ss.conj_expr = ""
+    bump()
+    flash("success", f"Experimento cargado: n(S) = {len(exp['S'])} y eventos {', '.join(exp['events'])}.")
+    st.rerun()
+
+
+# ---------------------------------------------------------------------------
+# B. Validador y evaluador de expresiones
+# ---------------------------------------------------------------------------
+class ExprError(Exception):
+    """Error de sintaxis o de semántica en una expresión de conjuntos."""
+
+OP_SYMBOL = {"UNION": "∪", "INTER": "∩", "DIFF": "−", "SYM": "Δ"}
+
+def tokenize(text):
+    """Convierte el texto en tokens (tipo, texto, posición). Rechaza símbolos no permitidos."""
+    toks, i, n = [], 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch.isspace():
+            i += 1
+            continue
+        if ch == "(":
+            toks.append(("LP", ch, i))
+        elif ch == ")":
+            toks.append(("RP", ch, i))
+        elif ch in "∪|":
+            toks.append(("UNION", ch, i))
+        elif ch in "∩&":
+            toks.append(("INTER", ch, i))
+        elif ch in "−-–\\":
+            toks.append(("DIFF", ch, i))
+        elif ch in "Δ△⊕":
+            toks.append(("SYM", ch, i))
+        elif ch in "ᶜ'’":
+            toks.append(("COMP", ch, i))
+        elif ch in "∅Ø":
+            toks.append(("EMPTY", ch, i))
+        elif ch == "^":
+            if text[i + 1:i + 2] == "c":
+                toks.append(("COMP", "^c", i))
+                i += 1
+            else:
+                raise ExprError(f"Símbolo '^' en la posición {i + 1}: solo se admite '^c' para el complemento.")
+        elif ch.isascii() and ch.isalpha():
+            j = i
+            while j < n and text[j].isascii() and (text[j].isalnum() or text[j] == "_"):
+                j += 1
+            word = text[i:j]
+            toks.append(("UNION", "U", i) if word == "U" else ("NAME", word, i))
+            i = j
+            continue
+        elif ch.isdigit():
+            raise ExprError(f"Nombre inválido en la posición {i + 1}: los nombres de conjuntos deben empezar con una letra.")
+        else:
+            raise ExprError(f"Símbolo no permitido '{ch}' en la posición {i + 1}.")
+        i += 1
+    return toks
+
+def check_parens(toks):
+    stack = []
+    for t in toks:
+        if t[0] == "LP":
+            stack.append(t)
+        elif t[0] == "RP":
+            if not stack:
+                raise ExprError(f"Paréntesis ')' sin su '(' correspondiente (posición {t[2] + 1}).")
+            stack.pop()
+    if stack:
+        raise ExprError(f"Paréntesis sin cerrar: el '(' de la posición {stack[-1][2] + 1} no tiene su ')'.")
+
+class Parser:
+    """Descenso recursivo. Precedencia (de mayor a menor):
+         1. ( )            paréntesis
+         2. ᶜ              complemento (postfijo)
+         3. ∩  −           intersección y diferencia (izquierda a derecha)
+         4. ∪  Δ           unión y diferencia simétrica (izquierda a derecha)
+    """
+    def __init__(self, toks):
+        self.t, self.i = toks, 0
+
+    def peek(self):
+        return self.t[self.i] if self.i < len(self.t) else None
+
+    def parse(self):
+        if not self.t:
+            raise ExprError("La expresión está vacía. Escribe, por ejemplo: (A ∪ B) ∩ C")
+        node = self.expr()
+        tok = self.peek()
+        if tok is not None:
+            raise ExprError(f"Falta un operador antes de '{tok[1]}' (posición {tok[2] + 1}). Entre dos conjuntos debe ir ∪, ∩, − o Δ.")
+        return node
+
+    def expr(self):                      # nivel 4: ∪ Δ
+        left = self.term()
+        while self.peek() is not None and self.peek()[0] in ("UNION", "SYM"):
+            op = self.peek()[0]
+            self.i += 1
+            left = ("bin", op, left, self.term())
+        return left
+
+    def term(self):                      # nivel 3: ∩ −
+        left = self.factor()
+        while self.peek() is not None and self.peek()[0] in ("INTER", "DIFF"):
+            op = self.peek()[0]
+            self.i += 1
+            left = ("bin", op, left, self.factor())
+        return left
+
+    def factor(self):                    # nivel 2: complemento postfijo
+        node = self.primary()
+        while self.peek() is not None and self.peek()[0] == "COMP":
+            self.i += 1
+            node = ("not", node)
+        return node
+
+    def primary(self):                   # nivel 1: nombre, ∅ o ( expr )
+        tok = self.peek()
+        prev = self.t[self.i - 1] if self.i > 0 else None
+        if tok is None:
+            if prev is not None and prev[0] in OP_SYMBOL:
+                raise ExprError(f"Expresión incompleta: falta un operando después de '{prev[1]}'.")
+            raise ExprError("Expresión incompleta.")
+        kind = tok[0]
+        if kind == "NAME":
+            self.i += 1
+            return ("set", tok[1])
+        if kind == "EMPTY":
+            self.i += 1
+            return ("empty",)
+        if kind == "LP":
+            self.i += 1
+            nxt = self.peek()
+            if nxt is not None and nxt[0] == "RP":
+                raise ExprError(f"Paréntesis vacíos en la posición {tok[2] + 1}: falta una expresión dentro de '( )'.")
+            node = self.expr()
+            closing = self.peek()
+            if closing is None:
+                raise ExprError(f"Paréntesis sin cerrar: el '(' de la posición {tok[2] + 1} no tiene su ')'.")
+            if closing[0] != "RP":
+                raise ExprError(f"Falta un operador antes de '{closing[1]}' (posición {closing[2] + 1}).")
+            self.i += 1
+            return node
+        if kind == "RP":
+            raise ExprError(f"Falta un operando antes de ')' (posición {tok[2] + 1}).")
+        if kind in OP_SYMBOL:
+            if prev is None:
+                raise ExprError(f"La expresión no puede comenzar con el operador '{tok[1]}'.")
+            if prev[0] == "LP":
+                raise ExprError(f"Falta un operando entre '(' y '{tok[1]}' (posición {tok[2] + 1}).")
+            raise ExprError(f"Dos operadores seguidos: '{prev[1]}' y '{tok[1]}' (posición {tok[2] + 1}). Falta un operando entre ellos.")
+        raise ExprError(f"El complemento '{tok[1]}' (posición {tok[2] + 1}) debe ir justo después de un conjunto o de un paréntesis cerrado.")
+
+def collect_names(node):
+    k = node[0]
+    if k == "set":
+        return [node[1]]
+    if k == "empty":
+        return []
+    if k == "not":
+        return collect_names(node[1])
+    return collect_names(node[2]) + collect_names(node[3])
+
+def ast_str(node, top=True):
+    """Expresión con paréntesis completos: muestra cómo se aplicó la precedencia."""
+    k = node[0]
+    if k == "set":
+        return node[1]
+    if k == "empty":
+        return "∅"
+    if k == "not":
+        return ast_str(node[1], False) + "ᶜ"
+    s = f"{ast_str(node[2], False)} {OP_SYMBOL[node[1]]} {ast_str(node[3], False)}"
+    return s if top else f"({s})"
+
+def eval_ast(node, env, universe, trace=None):
+    k = node[0]
+    if k == "set":
+        return env[node[1]]
+    if k == "empty":
+        return frozenset()
+    if k == "not":
+        res = universe - eval_ast(node[1], env, universe, trace)
+    else:
+        a = eval_ast(node[2], env, universe, trace)
+        b = eval_ast(node[3], env, universe, trace)
+        op = node[1]
+        res = a | b if op == "UNION" else a & b if op == "INTER" else a - b if op == "DIFF" else a ^ b
+    if trace is not None:
+        trace.append((ast_str(node), res))
+    return res
+
+def parse_expression(text):
+    toks = tokenize(text)
+    check_parens(toks)
+    return Parser(toks).parse()
+
+def evaluate_expression(text, S_list, S_name, events):
+    """Valida y evalúa. Lanza ExprError con un mensaje claro si algo está mal."""
+    tree = parse_expression(text)
+    if not S_list:
+        raise ExprError("El espacio muestral está vacío. Defínelo en el paso 1.")
+    names = list(dict.fromkeys(collect_names(tree)))
+    universe = frozenset(S_list)
+    env = {n: frozenset(v) for n, v in events.items()}
+    env[S_name] = universe
+    missing = [n for n in names if n not in env]
+    if missing:
+        hint = ""
+        if any(len(m) > 1 and "U" in m for m in missing):
+            hint = " Si querías unir conjuntos, sepáralos con espacios (A U B) o usa '∪'."
+        defined = ", ".join(list(events) + [S_name]) or "ninguno"
+        raise ExprError(f"Conjunto(s) no definido(s): {', '.join(missing)}. Conjuntos definidos: {defined}.{hint}")
+    trace = []
+    result = eval_ast(tree, env, universe, trace)
+    return dict(tree=tree, names=names, result=result, trace=trace, text=ast_str(tree))
+
+
+# ---------------------------------------------------------------------------
+# C. Cálculos de cardinalidad y probabilidad
+# ---------------------------------------------------------------------------
+def prob_text(n, nS):
+    if nS == 0:
+        return "—"
+    return f"{n}/{nS} = {n / nS:.4f} ({n / nS * 100:.2f} %)"
+
+def fshow(fr):
+    return str(fr.numerator) if fr.denominator == 1 else f"{fr.numerator}/{fr.denominator} ≈ {float(fr):.4f}"
+
+def formula_rows(S, ev, sn, a, b, c=None):
+    """Compara cada fórmula con el cálculo directo sobre los conjuntos."""
+    U = set(S)
+    nS = len(U)
+    A, B = set(ev[a]), set(ev[b])
+    nA, nB, nAB = len(A), len(B), len(A & B)
+    pA, pB, pAB = Fraction(nA, nS), Fraction(nB, nS), Fraction(nAB, nS)
+    card, prob = [], []
+
+    def add(rows, prop, formula, subs, by_formula, direct):
+        rows.append({
+            "Propiedad": prop, "Fórmula": formula, "Sustitución": subs,
+            "Por fórmula": by_formula if isinstance(by_formula, int) else fshow(by_formula),
+            "Directo (con los conjuntos)": direct if isinstance(direct, int) else fshow(direct),
+            "¿Coincide?": "✅" if by_formula == direct else "❌",
+        })
+
+    add(card, "Cardinalidad", f"n({a}) = |{a}|", f"|{a}| = {nA}", nA, len(A))
+    add(card, "Complemento", f"n({a}ᶜ) = n({sn}) − n({a})", f"{nS} − {nA}", nS - nA, len(U - A))
+    add(card, "Unión", f"n({a}∪{b}) = n({a}) + n({b}) − n({a}∩{b})", f"{nA} + {nB} − {nAB}", nA + nB - nAB, len(A | B))
+    add(card, "Diferencia", f"n({a}−{b}) = n({a}) − n({a}∩{b})", f"{nA} − {nAB}", nA - nAB, len(A - B))
+    add(card, "Dif. simétrica", f"n({a}Δ{b}) = n({a}) + n({b}) − 2n({a}∩{b})", f"{nA} + {nB} − 2·{nAB}", nA + nB - 2 * nAB, len(A ^ B))
+
+    add(prob, "Probabilidad", f"P({a}) = n({a}) / n({sn})", f"{nA}/{nS}", pA, Fraction(len(A), nS))
+    add(prob, "Evento seguro", f"P({sn}) = 1", f"{nS}/{nS}", Fraction(1), Fraction(len(U), nS))
+    add(prob, "Evento imposible", "P(∅) = 0", f"0/{nS}", Fraction(0), Fraction(len(set()), nS))
+    add(prob, "Complemento", f"P({a}ᶜ) = 1 − P({a})", f"1 − {nA}/{nS}", 1 - pA, Fraction(len(U - A), nS))
+    add(prob, "Unión", f"P({a}∪{b}) = P({a}) + P({b}) − P({a}∩{b})", f"{nA}/{nS} + {nB}/{nS} − {nAB}/{nS}", pA + pB - pAB, Fraction(len(A | B), nS))
+    add(prob, "Diferencia", f"P({a}−{b}) = P({a}) − P({a}∩{b})", f"{nA}/{nS} − {nAB}/{nS}", pA - pAB, Fraction(len(A - B), nS))
+    add(prob, "Dif. simétrica", f"P({a}Δ{b}) = P({a}) + P({b}) − 2P({a}∩{b})", f"{nA}/{nS} + {nB}/{nS} − 2·{nAB}/{nS}", pA + pB - 2 * pAB, Fraction(len(A ^ B), nS))
+
+    if c is not None:
+        C = set(ev[c])
+        nC, nAC, nBC, nABC = len(C), len(A & C), len(B & C), len(A & B & C)
+        pC, pAC, pBC, pABC = (Fraction(x, nS) for x in (nC, nAC, nBC, nABC))
+        add(card, "Unión de 3", f"n({a}∪{b}∪{c}) = n({a})+n({b})+n({c}) − n({a}∩{b}) − n({a}∩{c}) − n({b}∩{c}) + n({a}∩{b}∩{c})",
+            f"{nA}+{nB}+{nC} − {nAB} − {nAC} − {nBC} + {nABC}", nA + nB + nC - nAB - nAC - nBC + nABC, len(A | B | C))
+        add(prob, "Unión de 3", f"P({a}∪{b}∪{c}) = P({a})+P({b})+P({c}) − P({a}∩{b}) − P({a}∩{c}) − P({b}∩{c}) + P({a}∩{b}∩{c})",
+            f"{nA}+{nB}+{nC} − {nAB} − {nAC} − {nBC} + {nABC} (todo sobre {nS})",
+            pA + pB + pC - pAB - pAC - pBC + pABC, Fraction(len(A | B | C), nS))
+    return card, prob
+
+
+# ---------------------------------------------------------------------------
+# D. Visualización: diagramas de Venn (2 y 3 conjuntos)
+# ---------------------------------------------------------------------------
+VENN = {
+    2: dict(centers=[(-0.55, 0.0), (0.55, 0.0)], box=(-2.2, 2.2, -1.5, 1.5),
+            names_pos=[(-1.25, 1.2), (1.25, 1.2)],
+            atoms={1: (-1.2, 0.0), 2: (1.2, 0.0), 3: (0.0, 0.0), 0: (-1.7, -1.15)}),
+    3: dict(centers=[(-0.6, 0.35), (0.6, 0.35), (0.0, -0.7)], box=(-2.3, 2.3, -2.05, 1.85),
+            names_pos=[(-1.6, 1.4), (1.6, 1.4), (1.25, -1.6)],
+            atoms={1: (-1.15, 0.6), 2: (1.15, 0.6), 3: (0.0, 0.85), 4: (0.0, -1.3),
+                   5: (-0.65, -0.35), 6: (0.65, -0.35), 7: (0.0, 0.1), 0: (-1.85, -1.65)}),
+}
+VENN_COLORS = ["#1f4e79", "#2a9d8f", "#e63946"]
+RADIUS = 1.0
+
+def atom_groups(names, S, ev):
+    """Agrupa los elementos de S según a qué eventos pertenecen (región del diagrama)."""
+    groups = {}
+    for el in S:
+        code = sum(1 << i for i, n in enumerate(names) if el in ev[n])
+        groups.setdefault(code, []).append(el)
+    return groups
+
+def atoms_for_expression(tree, names, s_name):
+    """Evalúa la expresión sobre las regiones (no sobre los elementos) para saber cuáles resaltar."""
+    atoms = frozenset(range(2 ** len(names)))
+    env = {n: frozenset(a for a in atoms if (a >> i) & 1) for i, n in enumerate(names)}
+    env[s_name] = atoms
+    return eval_ast(tree, env, atoms)
+
+def venn_names_for(tree, s_name, ev, prefer=()):
+    used = [n for n in dict.fromkeys(collect_names(tree)) if n != s_name]
+    if len(used) > 3:
+        return None, f"La expresión usa {len(used)} eventos; el diagrama de Venn solo admite 2 o 3."
+    names = list(used)
+    for n in list(prefer) + list(ev):
+        if len(names) >= 2:
+            break
+        if n not in names and n in ev:
+            names.append(n)
+    if len(names) < 2:
+        return None, "Se necesitan al menos 2 eventos definidos para dibujar el diagrama."
+    order = list(ev)
+    return sorted(names, key=order.index), None
+
+def venn_figure(names, S, s_name, ev, selected=None, title=""):
+    k = len(names)
+    g = VENN[k]
+    x0, x1, y0, y1 = g["box"]
+    xs = np.linspace(x0, x1, 420)
+    ys = np.linspace(y0, y1, int(420 * (y1 - y0) / (x1 - x0)))
+    X, Y = np.meshgrid(xs, ys)
+    code = np.zeros(X.shape, dtype=int)
+    for i, (cx, cy) in enumerate(g["centers"]):
+        code += ((X - cx) ** 2 + (Y - cy) ** 2 <= RADIUS ** 2).astype(int) << i
+    z = np.isin(code, list(selected)).astype(int) if selected else np.zeros(X.shape, dtype=int)
+
+    fig = go.Figure(go.Heatmap(
+        x=xs, y=ys, z=z, zmin=0, zmax=1, showscale=False, hoverinfo="skip",
+        colorscale=[[0, "rgba(150,150,150,0.10)"], [1, "rgba(224,122,31,0.70)"]]))
+    shapes = [dict(type="rect", xref="x", yref="y", x0=x0, y0=y0, x1=x1, y1=y1, line=dict(color="gray", width=1.5))]
+    for i, (cx, cy) in enumerate(g["centers"]):
+        shapes.append(dict(type="circle", xref="x", yref="y", x0=cx - RADIUS, y0=cy - RADIUS,
+                           x1=cx + RADIUS, y1=cy + RADIUS, line=dict(color=VENN_COLORS[i], width=2.5)))
+    groups = atom_groups(names, S, ev)
+    notes = []
+    for atom, (px, py) in g["atoms"].items():
+        els = groups.get(atom, [])
+        lines = [", ".join(els[j:j + 3]) for j in range(0, min(len(els), 9), 3)]
+        text = "<br>".join(lines) + ("…" if len(els) > 9 else "") if els else "∅"
+        notes.append(dict(x=px, y=py, text=text, showarrow=False, font=dict(size=13)))
+    for i, (px, py) in enumerate(g["names_pos"]):
+        notes.append(dict(x=px, y=py, text=f"<b>{names[i]}</b>", showarrow=False,
+                          font=dict(size=18, color=VENN_COLORS[i])))
+    notes.append(dict(x=x0 + 0.05, y=y1 - 0.05, xanchor="left", yanchor="top", showarrow=False,
+                      text=f"<b>{s_name}</b> (n = {len(S)})", font=dict(size=13)))
+    fig.update_layout(
+        shapes=shapes, annotations=notes, title=title, height=470, margin=dict(t=50, b=10, l=10, r=10),
+        xaxis=dict(visible=False, range=[x0, x1], constrain="domain"),
+        yaxis=dict(visible=False, range=[y0, y1], scaleanchor="x", scaleratio=1))
+    return fig
+
+def region_table(names, S, ev):
+    groups = atom_groups(names, S, ev)
+    rows = []
+    for code in range(2 ** len(names)):
+        label = " ∩ ".join(n if (code >> i) & 1 else f"{n}ᶜ" for i, n in enumerate(names))
+        els = groups.get(code, [])
+        rows.append({"Región": label, "Elementos": fmt_set(els), "n": len(els), "Probabilidad": prob_text(len(els), len(S))})
+    return pd.DataFrame(rows)
+
+
+# ---------------------------------------------------------------------------
+# E. Interfaz del módulo 2
+# ---------------------------------------------------------------------------
+SYMBOLS = [" ∪ ", " ∩ ", "ᶜ", " − ", " Δ ", "(", ")", "∅"]
+
+def add_symbol(sym):
+    st.session_state.conj_expr_w = st.session_state.get("conj_expr_w", "") + sym
+
+def clear_expr():
+    st.session_state.conj_expr_w = ""
+
+def syntax_help():
+    with st.expander("📖 Sintaxis admitida y precedencia de operadores"):
+        st.markdown(
+            "| Nivel | Operación | Símbolos aceptados | Se aplica |\n"
+            "|---|---|---|---|\n"
+            "| 1 (mayor) | Paréntesis | `( )` | primero lo de adentro |\n"
+            "| 2 | Complemento | `ᶜ`  `^c`  `'` (después del conjunto) | postfijo |\n"
+            "| 3 | Intersección y diferencia | `∩` `&` · `−` `-` `\\` | izquierda a derecha |\n"
+            "| 4 (menor) | Unión y diferencia simétrica | `∪` `U` `\\|` · `Δ` `△` `⊕` | izquierda a derecha |\n\n"
+            "Otros símbolos: `∅` (conjunto vacío) y el nombre del espacio muestral (por ejemplo `S`).  \n"
+            "Nombres de conjuntos: letras, números y guion bajo, empezando por letra. `U` está reservada para la unión.\n\n"
+            "**Ejemplos de precedencia:** `A ∪ B ∩ C` = `A ∪ (B ∩ C)` · `A − B ∩ C` = `(A − B) ∩ C` · "
+            "`A ∪ B Δ C` = `(A ∪ B) Δ C` · `A ∩ Bᶜ` = `A ∩ (Bᶜ)`.  \n"
+            "Ante la duda, usa paréntesis."
+        )
+
+# ---- Paso 1
+def step_space():
+    ss = st.session_state
+    st.subheader("Paso 1 · Espacio muestral")
+    st.caption("Espacio muestral finito de resultados elementales distintos y equiprobables. No se permiten duplicados.")
+    S, sn = ss.conj_S, ss.conj_S_name
+
+    new_name = st.text_input("Nombre del espacio muestral", value=sn, key=K("s_name"))
+    if st.button("Aplicar nombre", key=K("s_name_btn")):
+        nm = new_name.strip()
+        err = None if nm == sn else valid_name(nm, taken=set(ss.conj_events))
+        if err:
+            st.error(err)
+        else:
+            ss.conj_S_name = nm
+            flash("success", f"Nombre del espacio muestral: {nm}")
+            bump()
+            st.rerun()
+
+    st.markdown("##### Agregar resultados elementales")
+    txt = st.text_area("Elementos separados por coma, espacio o salto de línea (ej.: `1, 2, 3` · `CC CS SC SS`)",
+                       key=K("s_add"), height=80)
+    if st.button("➕ Agregar elementos", key=K("s_add_btn")):
+        items = split_elements(txt)
+        if not items:
+            st.warning("Escribe al menos un elemento.")
+        else:
+            added, dups = add_elements(items)
+            if added:
+                flash("success", f"Se agregaron {len(added)} elemento(s): {', '.join(added)}")
+            if dups:
+                flash("warning", f"Duplicados ignorados: {', '.join(dups)} (ya pertenecen a {sn}).")
+            bump()
+            st.rerun()
+
+    g1, g2, g3 = st.columns(3)
+    lo = g1.number_input("Generar enteros desde", value=1, step=1, key=K("rg_lo"))
+    hi = g2.number_input("hasta", value=6, step=1, key=K("rg_hi"))
+    g3.write("")
+    if g3.button("Generar", key=K("rg_btn")):
+        if hi < lo:
+            st.error("El valor final debe ser mayor o igual que el inicial.")
+        elif hi - lo > 500:
+            st.error("Máximo 500 enteros por vez.")
+        else:
+            added, dups = add_elements([str(i) for i in range(int(lo), int(hi) + 1)])
+            flash("success", f"Se agregaron {len(added)} entero(s).")
+            if dups:
+                flash("warning", f"Duplicados ignorados: {', '.join(dups)}")
+            bump()
+            st.rerun()
+
+    if S:
+        st.markdown("##### Retirar resultados elementales")
+        rm = st.multiselect("Selecciona los que quieres retirar", S, key=K("s_rm"))
+        if st.button("🗑️ Retirar seleccionados", key=K("s_rm_btn")):
+            if not rm:
+                st.warning("Selecciona al menos un elemento.")
+            else:
+                ss.conj_S = [x for x in S if x not in rm]
+                afectados = []
+                for nm, els in ss.conj_events.items():
+                    if any(x in rm for x in els):
+                        afectados.append(nm)
+                    ss.conj_events[nm] = [x for x in els if x not in rm]
+                flash("success", f"Se retiraron: {', '.join(rm)}.")
+                if afectados:
+                    flash("info", f"También se quitaron de los eventos: {', '.join(afectados)}.")
+                bump()
+                st.rerun()
+    if S or ss.conj_events:
+        if st.button("Vaciar espacio muestral y eventos", key=K("s_clear")):
+            ss.conj_S, ss.conj_events = [], {}
+            flash("info", "Espacio muestral y eventos vaciados.")
+            bump()
+            st.rerun()
+
+    st.markdown("---")
+    c1, c2 = st.columns(2)
+    c1.metric(f"Cardinalidad n({sn})", len(S))
+    c2.metric("Probabilidad de cada resultado", f"1/{len(S)}" if S else "—")
+    st.markdown(f"**{sn}** = `{fmt_set(S)}`")
+    with st.expander("🧪 Cargar un experimento de ejemplo"):
+        experiment_buttons("s1")
+
+def experiment_buttons(prefix):
+    cols = st.columns(len(EXPERIMENTS))
+    for col, (title, exp) in zip(cols, EXPERIMENTS.items()):
+        col.caption(exp["hint"])
+        if col.button(title, key=f"{prefix}_{title}"):
+            load_experiment(exp)
+
+# ---- Paso 2
+def step_events():
+    ss = st.session_state
+    st.subheader("Paso 2 · Creación y administración de eventos")
+    if need_space():
+        return
+    S, sn, ev = ss.conj_S, ss.conj_S_name, ss.conj_events
+    st.caption(f"Cada evento es un subconjunto de {sn}. Puede ser vacío, igual a otro, disyunto o con elementos comunes.")
+
+    st.markdown("##### Crear evento")
+    c1, c2 = st.columns([1, 3])
+    nm = c1.text_input("Nombre", value=next_event_name(ev, sn), key=K("ev_new_name"))
+    sel = c2.multiselect(f"Elementos (seleccionados desde {sn})", S, key=K("ev_new_sel"))
+    extra = st.text_input("…o escribe elementos (deben pertenecer a S)", key=K("ev_new_extra"))
+    if st.button("➕ Crear evento", key=K("ev_new_btn")):
+        nm = nm.strip()
+        err = valid_name(nm, taken=set(ev) | {sn})
+        typed = split_elements(extra)
+        bad = [t for t in typed if t not in S]
+        if err:
+            st.error(err)
+        elif bad:
+            st.error(f"Estos elementos no pertenecen a {sn} y fueron rechazados: {', '.join(bad)}. No se creó el evento.")
+        else:
+            ev[nm] = ordered(set(sel) | set(typed), S)
+            flash("success", f"Evento {nm} = {fmt_set(ev[nm])} creado.")
+            bump()
+            st.rerun()
+
+    st.markdown("##### Eventos definidos")
+    if not ev:
+        st.info("Aún no hay eventos. Crea al menos uno.")
+    for nm in list(ev):
+        elems = ev[nm]
+        with st.expander(f"{nm} = {fmt_set(elems)}   ·   n({nm}) = {len(elems)}"):
+            new_nm = st.text_input("Nombre", value=nm, key=K(f"en_{nm}"))
+            new_sel = st.multiselect("Elementos", S, default=elems, key=K(f"es_{nm}"))
+            new_extra = st.text_input("Agregar escribiendo elementos (deben pertenecer a S)", key=K(f"ex_{nm}"))
+            b1, b2 = st.columns(2)
+            if b1.button("💾 Guardar cambios", key=K(f"sv_{nm}")):
+                nn = new_nm.strip()
+                err = None if nn == nm else valid_name(nn, taken=(set(ev) - {nm}) | {sn})
+                typed = split_elements(new_extra)
+                bad = [t for t in typed if t not in S]
+                if err:
+                    st.error(err)
+                elif bad:
+                    st.error(f"Estos elementos no pertenecen a {sn} y fueron rechazados: {', '.join(bad)}.")
+                else:
+                    new_elems = ordered(set(new_sel) | set(typed), S)
+                    ss.conj_events = {(nn if k == nm else k): (new_elems if k == nm else v) for k, v in ev.items()}
+                    flash("success", f"Evento {nn} actualizado: {fmt_set(new_elems)}")
+                    bump()
+                    st.rerun()
+            if b2.button("🗑️ Eliminar evento", key=K(f"dl_{nm}")):
+                del ev[nm]
+                flash("info", f"Evento {nm} eliminado.")
+                bump()
+                st.rerun()
+
+# ---- Paso 3
+def step_operations():
+    ss = st.session_state
+    st.subheader("Paso 3 · Operaciones entre conjuntos")
+    if need_space() or need_events(1):
+        return
+    S, sn, ev = ss.conj_S, ss.conj_S_name, ss.conj_events
+    names = list(ev)
+    c1, c2 = st.columns(2)
+    a = c1.selectbox("Evento A", names, key=K("op_a"))
+    b = c2.selectbox("Evento B", names, index=min(1, len(names) - 1), key=K("op_b"))
+    A, B, U = set(ev[a]), set(ev[b]), set(S)
+    ops = [
+        (f"Unión  {a} ∪ {b}", A | B),
+        (f"Intersección  {a} ∩ {b}", A & B),
+        (f"Complemento  {a}ᶜ = {sn} − {a}", U - A),
+        (f"Complemento  {b}ᶜ = {sn} − {b}", U - B),
+        (f"Diferencia  {a} − {b} = {a} ∩ {b}ᶜ", A - B),
+        (f"Diferencia  {b} − {a} = {b} ∩ {a}ᶜ", B - A),
+        (f"Dif. simétrica  {a} Δ {b} = ({a} − {b}) ∪ ({b} − {a})", A ^ B),
+    ]
+    df = pd.DataFrame([{
+        "Operación": label, "Resultado": fmt_set(ordered(res, S)), "n": len(res), "Probabilidad": prob_text(len(res), len(S))
+    } for label, res in ops])
+    st.dataframe(df, hide_index=True, use_container_width=True)
+
+    rel = []
+    if not (A & B):
+        rel.append(f"{a} y {b} son **disyuntos** ({a} ∩ {b} = ∅)")
+    else:
+        rel.append(f"{a} y {b} comparten: {fmt_set(ordered(A & B, S))}")
+    if A == B:
+        rel.append(f"{a} y {b} son **iguales**")
+    elif A <= B:
+        rel.append(f"{a} ⊆ {b}")
+    elif B <= A:
+        rel.append(f"{b} ⊆ {a}")
+    st.info(" · ".join(rel))
+    syntax_help()
+
+# ---- Paso 4
+def step_evaluator():
+    ss = st.session_state
+    st.subheader("Paso 4 · Validador y evaluador de expresiones")
+    if need_space() or need_events(1):
+        return
+    S, sn, ev = ss.conj_S, ss.conj_S_name, ss.conj_events
+    st.markdown("Conjuntos definidos: " + " · ".join(f"**{n}** = `{fmt_set(v)}`" for n, v in ev.items())
+                + f" · **{sn}** (universo, n = {len(S)})")
+    if "conj_expr_w" not in ss:
+        ss.conj_expr_w = ss.get("conj_expr", "")
+    st.text_input("Escribe una expresión", key="conj_expr_w", placeholder="Ejemplo: (A ∪ B) ∩ C")
+    cols = st.columns(len(SYMBOLS) + 1)
+    for i, s in enumerate(SYMBOLS):
+        cols[i].button(s.strip(), key=f"sym_{i}", on_click=add_symbol, args=(s,), use_container_width=True)
+    cols[-1].button("Borrar", key="sym_clear", on_click=clear_expr, use_container_width=True)
+    syntax_help()
+
+    expr = ss.conj_expr_w.strip()
+    ss.conj_expr = ss.conj_expr_w
+    if not expr:
+        st.info("Escribe una expresión o usa los botones de símbolos para armarla.")
+        return
+    try:
+        res = evaluate_expression(expr, S, sn, ev)
+    except ExprError as e:
+        st.error(f"❌ Expresión inválida: {e}")
+        return
+    st.success("✅ Expresión válida")
+    elems = ordered(res["result"], S)
+    st.markdown(f"**Expresión ingresada:** `{expr}`")
+    st.markdown(f"**Interpretada con paréntesis (precedencia aplicada):** `{res['text']}`")
+    st.markdown(f"**Conjunto resultante:** `{fmt_set(elems)}`")
+    c1, c2 = st.columns(2)
+    c1.metric("Cardinalidad n(E)", len(elems))
+    c2.metric("Probabilidad P(E) = n(E) / n(S)", prob_text(len(elems), len(S)))
+    if len(res["trace"]) > 1:
+        with st.expander("Evaluación paso a paso"):
+            st.dataframe(pd.DataFrame([{"Subexpresión": t, "Resultado": fmt_set(ordered(r_, S)), "n": len(r_)}
+                                       for t, r_ in res["trace"]]), hide_index=True, use_container_width=True)
+    names, msg = venn_names_for(res["tree"], sn, ev)
+    if names:
+        sel = atoms_for_expression(res["tree"], names, sn)
+        st.plotly_chart(venn_figure(names, S, sn, ev, sel, f"Región seleccionada: {res['text']}"), use_container_width=True)
+    else:
+        st.info(msg)
+
+# ---- Paso 5
+def step_formulas():
+    ss = st.session_state
+    st.subheader("Paso 5 · Cardinalidad y probabilidad clásica")
+    if need_space() or need_events(1):
+        return
+    S, sn, ev = ss.conj_S, ss.conj_S_name, ss.conj_events
+    names = list(ev)
+    c = st.columns(3)
+    a = c[0].selectbox("Evento A", names, key=K("f_a"))
+    b = c[1].selectbox("Evento B", names, index=min(1, len(names) - 1), key=K("f_b"))
+    cc = c[2].selectbox("Evento C (opcional, para unión de tres)", ["— ninguno —"] + names, key=K("f_c"))
+    cc = None if cc == "— ninguno —" else cc
+    m = st.columns(3)
+    m[0].metric(f"n({sn})", len(S))
+    m[1].metric(f"n({a})", len(ev[a]))
+    m[2].metric(f"P({a})", prob_text(len(ev[a]), len(S)))
+    card, prob = formula_rows(S, ev, sn, a, b, cc)
+    st.markdown("#### Cardinalidad")
+    st.dataframe(pd.DataFrame(card), hide_index=True, use_container_width=True)
+    st.markdown("#### Probabilidad clásica  P(E) = n(E) / n(S)")
+    st.dataframe(pd.DataFrame(prob), hide_index=True, use_container_width=True)
+    todo = all(r_["¿Coincide?"] == "✅" for r_ in card + prob)
+    if todo:
+        st.success("Todas las fórmulas coinciden con el resultado obtenido directamente a partir de los conjuntos.")
+    else:
+        st.error("Alguna fórmula no coincide con el cálculo directo. Revisa los datos.")
+
+# ---- Paso 6
+def step_venn():
+    ss = st.session_state
+    st.subheader("Paso 6 · Diagramas de Venn")
+    if need_space() or need_events(2):
+        return
+    S, sn, ev = ss.conj_S, ss.conj_S_name, ss.conj_events
+    if "venn_expr_w" not in ss:
+        ss.venn_expr_w = ss.get("conj_expr", "")
+    st.text_input("Expresión a resaltar (opcional)", key="venn_expr_w", placeholder="Ejemplo: (A ∩ B)ᶜ")
+    sel = st.multiselect("Eventos a dibujar (2 o 3)", list(ev), default=list(ev)[:3], key=K("venn_sel"))
+    expr = ss.venn_expr_w.strip()
+    tree = None
+    if expr:
+        try:
+            res = evaluate_expression(expr, S, sn, ev)
+        except ExprError as e:
+            st.error(f"❌ Expresión inválida: {e}")
+            return
+        tree = res["tree"]
+        names, msg = venn_names_for(tree, sn, ev, prefer=sel)
+    else:
+        names = [n for n in ev if n in sel]
+        msg = None if 2 <= len(names) <= 3 else "Selecciona 2 o 3 eventos."
+        if msg:
+            names = None
+    if not names:
+        st.warning(msg)
+        return
+    selected = atoms_for_expression(tree, names, sn) if tree is not None else None
+    title = f"Región: {res['text']}" if tree is not None else "Diagrama de Venn"
+    st.plotly_chart(venn_figure(names, S, sn, ev, selected, title), use_container_width=True)
+    if tree is not None:
+        elems = ordered(res["result"], S)
+        st.markdown(f"**Resultado:** `{fmt_set(elems)}` · n = {len(elems)} · P = {prob_text(len(elems), len(S))}")
+    st.markdown("##### Regiones del diagrama")
+    st.dataframe(region_table(names, S, ev), hide_index=True, use_container_width=True)
+
+# ---- Paso 7
+TESTS_OK = ["(A ∪ B) ∩ C", "(A ∩ B)ᶜ", "(A − B) ∪ C", "A Δ B", "(A ∪ B ∪ C)ᶜ", "(A ∩ B) ∪ (C − A)", "A^c ∩ B", "A U B"]
+TESTS_BAD = ["(A ∪ B", "A ∪ ∩ B", "A ∪ Z", "A B", "A $ B", "()", "∩ A", "A ∪"]
+
+def step_experiments():
+    ss = st.session_state
+    st.subheader("Paso 7 · Experimentos de prueba y precedencia")
+    st.markdown("##### Cargar un experimento")
+    st.caption("Solo se cargan los datos de entrada (S y eventos). Todos los resultados se calculan en los pasos siguientes.")
+    experiment_buttons("s7")
+    st.markdown("---")
+    st.markdown("##### Precedencia implementada")
+    syntax_help()
+    demo = st.text_input("Ver cómo se interpreta una expresión (solo sintaxis)", value="A ∪ B ∩ C", key="prec_demo")
+    try:
+        st.success(f"`{demo}`  →  `{ast_str(parse_expression(demo))}`")
+    except ExprError as e:
+        st.error(f"❌ {e}")
+    st.markdown("---")
+    st.markdown("##### Batería de pruebas del validador")
+    st.caption("Ejecuta expresiones válidas e inválidas sobre los conjuntos actuales (se esperan eventos A, B y C).")
+    if st.button("▶️ Ejecutar pruebas", key="run_tests"):
+        if not ss.conj_S:
+            st.warning("Define primero el espacio muestral y los eventos A, B y C.")
+            return
+        rows = []
+        for kind, exprs in (("válida", TESTS_OK), ("inválida", TESTS_BAD)):
+            for e in exprs:
+                try:
+                    res = evaluate_expression(e, ss.conj_S, ss.conj_S_name, ss.conj_events)
+                    els = ordered(res["result"], ss.conj_S)
+                    rows.append({"Expresión": e, "Tipo de prueba": kind, "Estado": "✅ válida",
+                                 "Detalle": f"{fmt_set(els)} · n = {len(els)} · P = {prob_text(len(els), len(ss.conj_S))}"})
+                except ExprError as err:
+                    rows.append({"Expresión": e, "Tipo de prueba": kind, "Estado": "❌ inválida", "Detalle": str(err)})
+        st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+
+def render_conjuntos(step):
+    init_conj()
+    show_flash()
+    if step.startswith("1"):
+        step_space()
+    elif step.startswith("2"):
+        step_events()
+    elif step.startswith("3"):
+        step_operations()
+    elif step.startswith("4"):
+        step_evaluator()
+    elif step.startswith("5"):
+        step_formulas()
+    elif step.startswith("6"):
+        step_venn()
+    else:
+        step_experiments()
+
+# =============================================================================
 # INTERFAZ DE USUARIO
 # =============================================================================
-
-st.title("Análisis Estadístico Descriptivo")
 
 if "parsed" not in st.session_state:
     st.session_state.parsed = parse_text(SAMPLES["Calificaciones"])
@@ -218,15 +1094,29 @@ if "parsed" not in st.session_state:
     st.session_state.stats_type = "Poblacional"
 
 with st.sidebar:
+    st.header("Módulo")
+    modulo = st.radio("Módulo", [MODULO_1, MODULO_2], label_visibility="collapsed")
     st.header("Pasos")
-    step = st.radio("Ir a", [
-        "1. Gestor de datos",
-        "2. Frecuencias",
-        "3. Tendencia y posición",
-        "4. Dispersión y atípicos",
-        "5. Momentos y forma",
-        "6. Dashboard e informe"
-    ], label_visibility="collapsed")
+    if modulo == MODULO_1:
+        step = st.radio("Ir a", [
+            "1. Gestor de datos",
+            "2. Frecuencias",
+            "3. Tendencia y posición",
+            "4. Dispersión y atípicos",
+            "5. Momentos y forma",
+            "6. Dashboard e informe"
+        ], label_visibility="collapsed")
+    else:
+        step = st.radio("Ir a", PASOS_CONJ, label_visibility="collapsed")
+
+# --- MÓDULO 2: CONJUNTOS Y PROBABILIDAD ---
+if modulo == MODULO_2:
+    st.title("Teoría de Conjuntos y Probabilidad")
+    render_conjuntos(step)
+    st.stop()
+
+# --- MÓDULO 1: ANÁLISIS ESTADÍSTICO DESCRIPTIVO (sin cambios) ---
+st.title("Análisis Estadístico Descriptivo")
 
 p = st.session_state.parsed
 r = None
